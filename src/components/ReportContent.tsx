@@ -94,20 +94,20 @@ export default function ReportContent() {
       </div>
 
       {/* Stats bar */}
-      <div className="grid grid-cols-3 gap-4">
-        <div className="job-card rounded-xl bg-card-bg p-4 text-center">
+      <div className="grid grid-cols-3 gap-2 sm:gap-4">
+        <div className="job-card rounded-xl bg-card-bg p-3 sm:p-4 text-center">
           <div className="text-2xl font-bold text-accent-light">
             {results.length}
           </div>
           <div className="text-xs text-foreground/40 mt-1">매칭 공고</div>
         </div>
-        <div className="job-card rounded-xl bg-card-bg p-4 text-center">
+        <div className="job-card rounded-xl bg-card-bg p-3 sm:p-4 text-center">
           <div className="text-2xl font-bold text-success">
             {topResult.score}점
           </div>
           <div className="text-xs text-foreground/40 mt-1">최고 매칭률</div>
         </div>
-        <div className="job-card rounded-xl bg-card-bg p-4 text-center">
+        <div className="job-card rounded-xl bg-card-bg p-3 sm:p-4 text-center">
           <div className="text-2xl font-bold text-warning">
             +{avgSalaryJump}%
           </div>
@@ -124,7 +124,7 @@ export default function ReportContent() {
           <span className="text-xs text-foreground/30">무료 공개</span>
         </div>
         {[topResult, ...freeResults].map((result, idx) => (
-          <div key={result.job.id} className="job-card rounded-2xl bg-card-bg p-6 space-y-4">
+          <div key={result.job.id} className="job-card rounded-2xl bg-card-bg p-4 sm:p-6 space-y-4">
             <div className="flex items-start justify-between gap-4">
               <div>
                 <div className="flex items-center gap-2 mb-1 flex-wrap">
@@ -249,7 +249,7 @@ export default function ReportContent() {
           {!unlocked && (
             <button
               onClick={() => setShowPayment(true)}
-              className="px-4 py-1.5 text-xs rounded-full glow-btn text-white font-medium pulse-cta"
+              className="px-3 sm:px-4 py-1.5 text-[10px] sm:text-xs rounded-full glow-btn text-white font-medium pulse-cta whitespace-nowrap"
             >
               전체 리포트 잠금 해제 9,900원
             </button>
@@ -303,7 +303,7 @@ export default function ReportContent() {
           {/* Overlay for locked state */}
           {!unlocked && lockedResults.length > 0 && (
             <div className="absolute inset-0 flex items-center justify-center rounded-2xl">
-              <div className="text-center space-y-4 bg-background/80 backdrop-blur-sm rounded-2xl p-8 border border-card-border">
+              <div className="text-center space-y-4 bg-background/80 backdrop-blur-sm rounded-2xl p-5 sm:p-8 border border-card-border">
                 <div className="text-4xl">&#128274;</div>
                 <p className="text-foreground/70 font-medium">
                   4순위부터 {lockedResults.length}개 공고가 잠겨있습니다

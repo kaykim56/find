@@ -38,12 +38,20 @@ body {
 .search-bar {
   display: flex;
   align-items: center;
-  gap: 14px;
+  gap: 10px;
   background: #f0f0f0;
   border: 1px solid #f0f0f0;
-  border-radius: 16px;
-  padding: 18px 24px;
+  border-radius: 14px;
+  padding: 14px 16px;
   transition: box-shadow 0.15s ease;
+}
+
+@media (min-width: 640px) {
+  .search-bar {
+    gap: 14px;
+    border-radius: 16px;
+    padding: 18px 24px;
+  }
 }
 
 .search-bar:focus-within {
@@ -52,12 +60,19 @@ body {
 
 .search-bar input {
   flex: 1;
+  min-width: 0;
   background: transparent;
   border: none;
   outline: none;
-  font-size: 16px;
+  font-size: 14px;
   color: #0a0a0a;
   letter-spacing: -0.01em;
+}
+
+@media (min-width: 640px) {
+  .search-bar input {
+    font-size: 16px;
+  }
 }
 
 .search-bar input::placeholder {

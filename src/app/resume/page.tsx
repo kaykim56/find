@@ -1,7 +1,9 @@
 "use client";
 
-import { useState, useRef } from "react";
+import { useState, useRef, useEffect, Suspense } from "react";
+import { useSearchParams } from "next/navigation";
 import { SITE_SCHEMAS } from "@/lib/site-schemas";
+import { consumePendingResume } from "@/lib/resume-transfer";
 import Link from "next/link";
 import ResumeLoadingAnimation from "@/components/ResumeLoadingAnimation";
 import { Document, Paragraph, TextRun, HeadingLevel, Packer } from "docx";
@@ -85,8 +87,21 @@ GitHub: github.com/jihunkim-dev
 
 // ── Main ──────────────────────────────────────────────────
 export default function ResumePage() {
+  return (
+    <Suspense>
+      <ResumePageInner />
+    </Suspense>
+  );
+}
+
+function ResumePageInner() {
+  const searchParams = useSearchParams();
   const [phase, setPhase] = useState<Phase>("idle");
-  const [selectedSite, setSelectedSite] = useState("saramin");
+  const [selectedSite, setSelectedSite] = useState(
+    SITE_SCHEMAS.some((s) => s.id === searchParams.get("site"))
+      ? searchParams.get("site")!
+      : "saramin"
+  );
   const [inputMode, setInputMode] = useState<"file" | "text">("file");
   const [textInput, setTextInput] = useState("");
   const [file, setFile] = useState<File | null>(null);
@@ -103,6 +118,21 @@ export default function ResumePage() {
 
   const selectedSchema = SITE_SCHEMAS.find((s) => s.id === selectedSite)!;
   const showSplit = phase !== "idle";
+  const didAutoConvert = useRef(false);
+
+  // 홈에서 파일을 넘겨받았으면 자동 변환 시작
+  useEffect(() => {
+    if (didAutoConvert.current) return;
+    const pending = consumePendingResume();
+    if (pending) {
+      didAutoConvert.current = true;
+      setFile(pending.file);
+      setSelectedSite(pending.siteId);
+      setInputMode("file");
+      convert(pending.siteId, pending.file);
+    }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // ── File handler ────────────────────────────────────────
   function handleFile(f: File) {
@@ -120,9 +150,10 @@ export default function ResumePage() {
   }
 
   // ── Conversion (streaming) ───────────────────────────────
-  async function convert(siteId: string = selectedSite) {
-    if (inputMode === "file" && !file) { setError("파일을 업로드해주세요."); return; }
-    if (inputMode === "text" && !textInput.trim()) { setError("이력서 내용을 입력해주세요."); return; }
+  async function convert(siteId: string = selectedSite, overrideFile?: File) {
+    const useFile = overrideFile ?? file;
+    if (inputMode === "file" && !useFile && !overrideFile) { setError("파일을 업로드해주세요."); return; }
+    if (inputMode === "text" && !textInput.trim() && !overrideFile) { setError("이력서 내용을 입력해주세요."); return; }
 
     setSelectedSite(siteId);
     setPhase("loading");
@@ -132,7 +163,7 @@ export default function ResumePage() {
 
     try {
       const formData = new FormData();
-      if (inputMode === "file" && file) formData.append("file", file);
+      if (useFile) formData.append("file", useFile);
       else formData.append("text", textInput);
       formData.append("site", siteId);
 
@@ -182,7 +213,10 @@ export default function ResumePage() {
             }
             // 점진적 JSON 파싱 시도
             try {
-              const raw = fullText.replace(/```json\n?/g, "").replace(/```\n?/g, "").trim();
+              let raw = fullText.replace(/```json\n?/g, "").replace(/```\n?/g, "").trim();
+              const js = raw.indexOf("{");
+              const je = raw.lastIndexOf("}");
+              if (js !== -1 && je !== -1) raw = raw.slice(js, je + 1);
               const parsed = JSON.parse(raw);
               setResult(parsed);
               setPhase("done");
@@ -192,12 +226,19 @@ export default function ResumePage() {
           } else if (event.type === "done") {
             setSiteInfo(event.site);
             setStreamingText(fullText);
-            // 최종 파싱
+            // 최종 파싱 — JSON 블록 추출 후 파싱
+            let raw = fullText.replace(/```json\n?/g, "").replace(/```\n?/g, "").trim();
+            // JSON 시작/끝 위치만 추출 (앞뒤 잡음 제거)
+            const jsonStart = raw.indexOf("{");
+            const jsonEnd = raw.lastIndexOf("}");
+            if (jsonStart !== -1 && jsonEnd !== -1) {
+              raw = raw.slice(jsonStart, jsonEnd + 1);
+            }
             try {
-              const raw = fullText.replace(/```json\n?/g, "").replace(/```\n?/g, "").trim();
               const parsed = JSON.parse(raw);
               setResult(parsed);
             } catch {
+              console.error("파싱 실패 원본:", fullText);
               throw new Error("변환 결과 파싱 오류. 다시 시도해주세요.");
             }
             setPhase("done");
@@ -348,7 +389,7 @@ export default function ResumePage() {
             {/* 플랫폼 선택 */}
             <div className="mb-8 space-y-3">
               <label className="text-xs text-foreground/30 font-medium tracking-widest uppercase">플랫폼</label>
-              <div className="grid grid-cols-3 gap-1.5">
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
                 {SITE_SCHEMAS.map((s) => (
                   <button
                     key={s.id}
@@ -370,7 +411,7 @@ export default function ResumePage() {
             <div className="mb-8" style={{ borderTop: "1px solid #141414" }} />
 
             {/* 입력 방식 탭 */}
-            <div className="mb-5 flex items-center justify-between gap-4">
+            <div className="mb-5 flex items-center justify-between gap-2 sm:gap-4">
               <div className="flex gap-1 p-1 rounded-lg" style={{ background: "#111111" }}>
                 {(["file", "text"] as const).map((mode) => (
                   <button
@@ -401,7 +442,7 @@ export default function ResumePage() {
             {/* 파일 업로드 */}
             {inputMode === "file" && (
               <div
-                className="rounded-xl border-2 border-dashed p-10 text-center cursor-pointer transition-all mb-6"
+                className="rounded-xl border-2 border-dashed p-6 sm:p-10 text-center cursor-pointer transition-all mb-6"
                 style={{ borderColor: dragOver ? "#ededed" : "#1c1c1c", background: dragOver ? "#111111" : "transparent" }}
                 onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
                 onDragLeave={() => setDragOver(false)}
@@ -579,7 +620,7 @@ export default function ResumePage() {
 
           {/* 결과 */}
           {phase === "done" && result && (
-            <div className="px-8 py-10 max-w-2xl">
+            <div className="px-4 sm:px-8 py-6 sm:py-10 max-w-2xl">
 
               {/* 결과 헤더 */}
               <div className="flex items-start justify-between mb-8 gap-4">
