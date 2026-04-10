@@ -1,0 +1,108 @@
+@import "tailwindcss";
+
+:root {
+  --bg: #0a0a0a;
+  --fg: #ededed;
+  --fg-muted: #505050;
+  --fg-subtle: #2a2a2a;
+  --card-bg: #111111;
+  --card-border: #1c1c1c;
+  --accent: #ededed;
+  --accent-light: #c0c0c0;
+  --success: #4ade80;
+  --warning: #fbbf24;
+}
+
+@theme inline {
+  --color-background: var(--bg);
+  --color-foreground: var(--fg);
+  --color-muted: var(--fg-muted);
+  --color-card-bg: var(--card-bg);
+  --color-card-border: var(--card-border);
+  --color-accent: var(--accent);
+  --color-accent-light: var(--accent-light);
+  --color-success: var(--success);
+  --color-warning: var(--warning);
+  --font-sans: var(--font-geist-sans);
+  --font-mono: var(--font-geist-mono);
+}
+
+body {
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--font-sans), Arial, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Search bar */
+.search-bar {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  background: #f0f0f0;
+  border: 1px solid #f0f0f0;
+  border-radius: 16px;
+  padding: 18px 24px;
+  transition: box-shadow 0.15s ease;
+}
+
+.search-bar:focus-within {
+  box-shadow: 0 0 0 3px rgba(255,255,255,0.15);
+}
+
+.search-bar input {
+  flex: 1;
+  background: transparent;
+  border: none;
+  outline: none;
+  font-size: 16px;
+  color: #0a0a0a;
+  letter-spacing: -0.01em;
+}
+
+.search-bar input::placeholder {
+  color: #999999;
+}
+
+/* Blur lock */
+.blur-lock {
+  filter: blur(5px);
+  user-select: none;
+  pointer-events: none;
+}
+
+/* Gradient text → clean white */
+.gradient-text {
+  color: var(--fg);
+}
+
+/* Button */
+.glow-btn {
+  background: var(--fg);
+  color: #0a0a0a;
+  transition: opacity 0.15s ease;
+}
+
+.glow-btn:hover {
+  opacity: 0.85;
+}
+
+/* Card */
+.job-card {
+  transition: border-color 0.15s ease;
+  border: 1px solid var(--card-border);
+}
+
+.job-card:hover {
+  border-color: #2e2e2e;
+}
+
+/* Pulse CTA */
+@keyframes pulse-subtle {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.85; }
+}
+
+.pulse-cta {
+  animation: pulse-subtle 2.5s ease-in-out infinite;
+}
