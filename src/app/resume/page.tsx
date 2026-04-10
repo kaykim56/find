@@ -449,7 +449,7 @@ function ResumePageInner() {
                 onDrop={(e) => { e.preventDefault(); setDragOver(false); const f = e.dataTransfer.files[0]; if (f) handleFile(f); }}
                 onClick={() => fileInputRef.current?.click()}
               >
-                <input ref={fileInputRef} type="file" accept=".pdf,.docx,.doc,.txt" className="hidden"
+                <input ref={fileInputRef} type="file" accept="*/*" className="hidden"
                   onChange={(e) => { const f = e.target.files?.[0]; if (f) handleFile(f); }} />
                 {file ? (
                   <div className="space-y-2">
