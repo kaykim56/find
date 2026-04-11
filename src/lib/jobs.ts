@@ -207,54 +207,393 @@ export interface MatchResult {
   salaryJumpPercent: number;
 }
 
+// ── 직무 동의어 사전 ────────────────────────────────────
+// 유저가 입력한 키워드와 실제 공고 태그/제목에 쓰이는 표현 연결
+const ROLE_SYNONYMS: Record<string, string[]> = {
+  "프론트엔드": ["프론트엔드", "프론트", "frontend", "front-end", "fe", "react", "vue", "next.js", "웹 개발", "웹개발"],
+  "백엔드": ["백엔드", "backend", "back-end", "be", "서버", "spring", "node", "java 개발", "python 개발"],
+  "풀스택": ["풀스택", "fullstack", "full-stack"],
+  "데이터분석": ["데이터분석", "데이터 분석", "데이터 분석가", "data analyst", "analytics"],
+  "데이터엔지니어": ["데이터엔지니어", "data engineer", "etl"],
+  "마케팅": ["마케팅", "마케터", "marketing"],
+  "퍼포먼스마케팅": ["퍼포먼스마케팅", "퍼포먼스 마케팅", "퍼포먼스 마케터", "performance marketing"],
+  "콘텐츠마케팅": ["콘텐츠마케팅", "콘텐츠 마케팅", "콘텐츠 마케터", "content marketing"],
+  "마케팅기획": ["마케팅기획", "마케팅 기획", "브랜드 마케팅"],
+  "광고영업": ["광고영업", "광고 영업", "ad sales"],
+  "영업": ["영업", "sales", "세일즈"],
+  "영업관리": ["영업관리", "영업 관리", "sales manager"],
+  "서비스기획": ["서비스기획", "서비스 기획", "pm", "product manager", "프로덕트 매니저"],
+  "ux디자인": ["ux", "ui", "ux디자인", "ux 디자이너", "ui 디자이너", "제품 디자이너"],
+  "디자인": ["디자인", "디자이너", "designer"],
+  "총무": ["총무", "ga", "general affairs"],
+  "기획": ["기획", "planner"],
+};
+
+/** role 키워드를 정규화하고 동의어로 확장. */
+function expandRole(role: string): string[] {
+  const lower = role.toLowerCase().trim();
+  const terms = new Set<string>([lower]);
+  // 키 매칭
+  for (const [key, syns] of Object.entries(ROLE_SYNONYMS)) {
+    if (lower.includes(key) || syns.some((s) => lower.includes(s))) {
+      terms.add(key);
+      syns.forEach((s) => terms.add(s));
+    }
+  }
+  return Array.from(terms);
+}
+
+/** 문자열이 role 관련 용어 중 하나를 포함하는지 */
+function matchesAnyTerm(text: string, terms: string[]): boolean {
+  const lower = text.toLowerCase();
+  return terms.some((t) => t.length >= 2 && lower.includes(t));
+}
+
+/** 직무 매칭 점수: 제목/태그 기반, 최대 45점 */
+function scoreRole(job: Job, terms: string[]): number {
+  const titleMatch = matchesAnyTerm(job.title, terms);
+  const tagMatch = job.tags.some((tag) => matchesAnyTerm(tag, terms));
+  if (titleMatch && tagMatch) return 45;
+  if (titleMatch) return 40;
+  if (tagMatch) return 32;
+  return 0;
+}
+
+/**
+ * 광역권 근거리 매핑.
+ * "서울" 검색 시 경기/인천 공고도 중간 점수로 허용해 "수도권 감각"을 반영.
+ * 키는 정규화(시/도/특별시/광역시 제거)된 지역명.
+ */
+const METRO_AREA: Record<string, string[]> = {
+  서울: ["경기", "인천"],
+  경기: ["서울", "인천"],
+  인천: ["서울", "경기"],
+  부산: ["울산", "경남", "김해"],
+  울산: ["부산", "경남"],
+  대구: ["경북"],
+  경북: ["대구"],
+  대전: ["충남", "세종"],
+  세종: ["대전", "충남"],
+  충남: ["대전", "세종"],
+  광주: ["전남"],
+  전남: ["광주"],
+};
+
+/**
+ * 지역 매칭 점수: 최대 40점. 3단계 — 정확/광역권/불일치.
+ * 불일치(0점)는 matchJobs에서 하드필터로 제외된다.
+ */
+function scoreRegion(job: Job, region: string): number {
+  if (!region || !job.location) return 0;
+  const loc = job.location.toLowerCase();
+  const reg = region.toLowerCase();
+  // 정확 일치 (예: "서울" → "서울 강남구")
+  if (loc.includes(reg)) return 40;
+  // 광역 정규화 (예: "서울특별시" → "서울")
+  const regionKey = reg.replace(/시|도|특별시|광역시/g, "").trim();
+  if (regionKey && loc.includes(regionKey)) return 35;
+  // 광역권 근거리 (예: "서울" 검색 → "성남시 분당구 판교")
+  const neighbors = METRO_AREA[regionKey] ?? [];
+  if (neighbors.some((n) => loc.includes(n))) return 20;
+  return 0;
+}
+
+/**
+ * 급여 매칭 점수: 최대 15점 (비대칭).
+ * - 공고 급여가 희망 이상이면 만점에 가까움 (유저는 "이상"을 원함)
+ * - 공고 급여가 희망 미만이면 부족 정도에 따라 감점
+ * - 급여 정보 없음(0)은 중립 처리 (5점)
+ *
+ * 공고의 max가 유저 기대를 만족하는지가 핵심이므로 salaryMax 기준.
+ */
+function scoreSalary(job: Job, desiredSalary: number): number {
+  if (desiredSalary <= 0) return 5;
+  const jobMax = job.salaryMax;
+  if (jobMax <= 0) return 5; // 정보 없음 → 중립
+
+  if (jobMax >= desiredSalary) {
+    // 희망 이상 — 만점 기본, 너무 과하면 약간 감점
+    const over = (jobMax - desiredSalary) / desiredSalary;
+    if (over <= 0.5) return 15;  // 100~150%
+    if (over <= 1.0) return 13;  // 150~200%
+    return 10;                    // 200% 이상
+  } else {
+    // 희망 미만 — 부족할수록 감점
+    const shortfall = (desiredSalary - jobMax) / desiredSalary;
+    if (shortfall <= 0.05) return 12; // 5% 미만 부족
+    if (shortfall <= 0.1) return 8;   // 10% 미만
+    if (shortfall <= 0.2) return 4;   // 20% 미만
+    return 0;                          // 크게 부족
+  }
+}
+
 export function matchJobs(
   role: string,
   desiredSalary: number,
   region: string,
   jobList: Job[] = MOCK_JOBS
 ): MatchResult[] {
-  const roleLower = role.toLowerCase();
-  const regionLower = region.toLowerCase();
+  const roleTerms = expandRole(role);
 
-  const scored = jobList.map((job) => {
-    let score = 0;
+  const scored = jobList
+    .map((job) => {
+      const roleScore = scoreRole(job, roleTerms);
+      // Hard filter: 직무 매칭이 전혀 안 되면 결과에서 제외
+      if (roleScore === 0) return null;
 
-    // 직무 매칭 (40점)
-    const titleMatch =
-      job.title.toLowerCase().includes(roleLower) ||
-      job.tags.some((t) => t.toLowerCase().includes(roleLower));
-    if (titleMatch) score += 40;
-    else {
-      // 부분 매칭
-      const chars = roleLower.split("");
-      const partial = chars.filter((c) =>
-        job.title.toLowerCase().includes(c)
-      ).length;
-      score += Math.min(20, (partial / chars.length) * 20);
-    }
+      const regionScore = scoreRegion(job, region);
+      // Hard filter: 지역이 입력됐는데 정확/광역권 모두 안 맞으면 제외
+      if (region && regionScore === 0) return null;
 
-    // 지역 매칭 (30점)
-    if (job.location.toLowerCase().includes(regionLower)) score += 30;
-    else if (
-      regionLower.includes("서울") &&
-      job.location.includes("서울")
-    )
-      score += 20;
+      const salaryScore = scoreSalary(job, desiredSalary);
 
-    // 급여 매칭 (30점)
-    const midSalary = (job.salaryMin + job.salaryMax) / 2;
-    const salaryDiff = Math.abs(midSalary - desiredSalary);
-    const salaryScore = Math.max(0, 30 - (salaryDiff / desiredSalary) * 30);
-    score += salaryScore;
+      const score = roleScore + regionScore + salaryScore;
 
-    // 연봉 점프 가능성
-    const salaryJumpPercent =
-      desiredSalary > 0
-        ? Math.round(((job.salaryMax - desiredSalary) / desiredSalary) * 100)
-        : 0;
+      const salaryJumpPercent =
+        desiredSalary > 0 && job.salaryMax > 0
+          ? Math.round(((job.salaryMax - desiredSalary) / desiredSalary) * 100)
+          : 0;
 
-    return { job, score: Math.round(score), salaryJumpPercent };
-  });
+      return { job, score: Math.round(score), salaryJumpPercent };
+    })
+    .filter((r): r is MatchResult => r !== null);
 
   return scored.sort((a, b) => b.score - a.score).slice(0, 10);
+}
+
+// ── 경력 대역 파싱 ──────────────────────────────────────
+// 공고 태그/타이틀에서 요구 연차를 추출한다. 연차별 연봉 표시와
+// 유사 공고 필터링에 공통으로 쓰인다.
+
+export interface ExperienceBand {
+  minYears: number;
+  maxYears: number; // 상한 없음은 Number.POSITIVE_INFINITY
+  kind: "fresh" | "any" | "range" | "open";
+  label: string;    // UI 표시용 원문 또는 정규화 라벨
+}
+
+/**
+ * 공고 텍스트에서 경력 대역을 추출.
+ * - "신입" → {0, 1, "fresh"}
+ * - "경력무관" / "무관" / "신입/경력" → {0, ∞, "any"}
+ * - "경력 N~M년" / "N~M년" → {N, M, "range"}
+ * - "경력 N년 이상" / "N년↑" / "N년차" → {N, ∞, "open"}
+ * 매칭 안 되면 null (데이터 없음).
+ */
+export function extractExperienceBand(
+  tags: string[],
+  title?: string
+): ExperienceBand | null {
+  const text = [...(tags ?? []), title ?? ""].join(" ");
+  if (!text.trim()) return null;
+
+  // 신입+경력 동시 명시 → any
+  if (/신입\s*[·,\/]\s*경력|경력\s*[·,\/]\s*신입/.test(text)) {
+    return { minYears: 0, maxYears: Infinity, kind: "any", label: "신입·경력" };
+  }
+  // 경력무관
+  if (/경력\s*무관|경력무관/.test(text)) {
+    return { minYears: 0, maxYears: Infinity, kind: "any", label: "경력무관" };
+  }
+  // N~M년
+  const range = text.match(/(\d+)\s*[~\-]\s*(\d+)\s*년/);
+  if (range) {
+    const min = parseInt(range[1], 10);
+    const max = parseInt(range[2], 10);
+    return { minYears: min, maxYears: max, kind: "range", label: `${min}~${max}년` };
+  }
+  // N년 이상 / N년↑ / N년+
+  const open = text.match(/(\d+)\s*년\s*(?:이상|↑|\+)/);
+  if (open) {
+    const min = parseInt(open[1], 10);
+    return { minYears: min, maxYears: Infinity, kind: "open", label: `${min}년 이상` };
+  }
+  // 경력 N년 / N년차
+  const single = text.match(/(?:경력\s*)?(\d+)\s*년\s*차?/);
+  if (single && /경력|년차/.test(text)) {
+    const min = parseInt(single[1], 10);
+    return { minYears: min, maxYears: Infinity, kind: "open", label: `${min}년차 이상` };
+  }
+  // 단순 "신입"
+  if (/신입/.test(text) && !/경력/.test(text)) {
+    return { minYears: 0, maxYears: 1, kind: "fresh", label: "신입" };
+  }
+  return null;
+}
+
+/** 두 경력 대역이 겹치는지 검사 (둘 중 하나가 null이면 true — 모를 때는 포함). */
+export function overlapBands(
+  a: ExperienceBand | null,
+  b: ExperienceBand | null
+): boolean {
+  if (!a || !b) return true;
+  return a.minYears <= b.maxYears && b.minYears <= a.maxYears;
+}
+
+// ── 유사 공고 검색 & 연봉 분포 ──────────────────────────
+//
+// 목적: 특정 공고와 같은 직무·지역의 다른 공고들의 연봉 분포를 집계해
+// "이 공고가 시장 대비 어느 수준인지" 객관적으로 보여주기 위한 유틸.
+// LLM 추정이 아니라 실제 스크랩된 공고 데이터 기반.
+
+/** 유사 공고 필터 메타 (UI에 어떤 축이 적용됐는지 노출용). */
+export interface SimilarJobsFilterMeta {
+  employmentTypeMatched: boolean; // 고용형태 필터가 실제 적용됐는가
+  bandMatched: boolean;            // 경력 대역 overlap 필터가 적용됐는가
+  tagOverlapRequired: boolean;     // 태그 교집합 필터가 적용됐는가
+}
+
+/**
+ * 같은 직무 + 같은 지역에 속하는 공고들을 다축으로 필터링.
+ *
+ * 적용 필터 (위→아래 순, 조건 만족 시에만 활성):
+ *  1) role: 직무 동의어 매칭 (필수)
+ *  2) region: 지역/광역권 매칭 (region 있을 때만)
+ *  3) employment type: 기준 공고와 고용형태 동일 (정규직/알바/계약직 섞지 않음)
+ *  4) experience band: 기준 공고와 요구 연차 구간이 겹치는 공고만
+ *  5) tag overlap: 기준 공고의 도메인 태그가 2개 이상이면 1개 이상 겹쳐야 함
+ *     → "영업" 매칭에서 보험영업 vs IT영업 섞이는 문제 완화
+ */
+export function findSimilarJobs(
+  targetJob: Job,
+  role: string,
+  region: string,
+  jobList: Job[]
+): { jobs: Job[]; meta: SimilarJobsFilterMeta } {
+  const roleTerms = expandRole(role);
+  const targetBand = extractExperienceBand(targetJob.tags, targetJob.title);
+  const targetType = targetJob.type;
+
+  // 도메인 태그 후보: 경력/학력/고용형태 관련 토큰 제외
+  const NOISE_TAG = /^(경력|신입|무관|정규직|계약직|알바|파트타임|대졸|초대졸|학력무관|년|년차)/;
+  const targetTagSet = new Set(
+    (targetJob.tags ?? [])
+      .map((t) => t.toLowerCase().trim())
+      .filter((t) => t.length >= 2 && !NOISE_TAG.test(t) && !/\d+년/.test(t))
+  );
+
+  const employmentTypeMatched = !!targetType;
+  const bandMatched = !!targetBand;
+  const tagOverlapRequired = targetTagSet.size >= 2;
+
+  const jobs = jobList.filter((j) => {
+    if (j.id === targetJob.id) return false;
+    if (scoreRole(j, roleTerms) === 0) return false;
+    if (region && scoreRegion(j, region) === 0) return false;
+
+    // (3) 고용형태 일치 — 정규직 vs 알바는 연봉 단위 자체가 달라 섞이면 안 됨
+    if (employmentTypeMatched && j.type && j.type !== targetType) return false;
+
+    // (4) 경력 대역 overlap
+    if (bandMatched) {
+      const candBand = extractExperienceBand(j.tags, j.title);
+      if (!overlapBands(targetBand, candBand)) return false;
+    }
+
+    // (5) 태그 교집합 — 같은 "영업"이어도 업종 태그가 전혀 다르면 제외
+    if (tagOverlapRequired) {
+      const hasOverlap = (j.tags ?? []).some((t) =>
+        targetTagSet.has(t.toLowerCase().trim())
+      );
+      if (!hasOverlap) return false;
+    }
+
+    return true;
+  });
+
+  return {
+    jobs,
+    meta: { employmentTypeMatched, bandMatched, tagOverlapRequired },
+  };
+}
+
+export interface SalaryDistribution {
+  count: number;   // 연봉 정보가 있는 샘플 수
+  min: number;
+  p25: number;
+  median: number;
+  p75: number;
+  max: number;
+  mean: number;
+}
+
+/**
+ * 합리적 연봉 범위 (만원 단위).
+ * - 하한 1,500: 월급(200~300만원) 값이 salaryMin/Max에 그대로 저장된 케이스 제외
+ * - 상한 20,000 (2억): 성과급·임원직 등 이상치 제외
+ * 이 범위를 벗어난 값은 집계에서 제외한다.
+ */
+const SALARY_VALID_MIN = 1500;
+const SALARY_VALID_MAX = 20000;
+
+/**
+ * 반복적 Ratio 기반 이상치 제거.
+ *
+ * Bimodal 분포(예: 일반 총무 3,000만원대 + 보험영업총무 1억+)에서 극값을 자른다.
+ * MAD/IQR 모두 bimodal에 취약하므로, 중간값 대비 배수 범위로 자르는 단순 방법이
+ * 연봉 데이터에는 더 안정적이다.
+ *
+ * 절차:
+ *  1) 현재 중간값 M 계산
+ *  2) [M * 0.4, M * 2.5] 범위 밖 값 제거
+ *  3) 최대 2회 반복 (제거로 인해 M이 이동하면 재계산)
+ */
+function ratioFilter(values: number[]): number[] {
+  if (values.length < 6) return values;
+  let filtered = [...values];
+  for (let pass = 0; pass < 2; pass++) {
+    const sorted = [...filtered].sort((a, b) => a - b);
+    const median = sorted[Math.floor(sorted.length / 2)];
+    if (median <= 0) return filtered;
+    const next = filtered.filter((v) => v >= median * 0.4 && v <= median * 2.5);
+    if (next.length === filtered.length) break; // 안정 상태
+    if (next.length < 4) return filtered;        // 과도 제거 방지
+    filtered = next;
+  }
+  return filtered;
+}
+
+/** 공고 리스트에서 유효한 대표 연봉값들만 추출 (이상치 2단계 제거). */
+export function extractValidSalaries(jobs: Job[]): number[] {
+  const rawValues: number[] = [];
+  for (const j of jobs) {
+    const v = getJobRepresentativeSalary(j);
+    if (v == null) continue;
+    if (v < SALARY_VALID_MIN || v > SALARY_VALID_MAX) continue;
+    rawValues.push(v);
+  }
+  return ratioFilter(rawValues);
+}
+
+/**
+ * 공고 리스트에서 대표 연봉값(만원 단위)을 추출해 분포를 계산한다.
+ * 대표값: range는 중간값, single/ceiling/floor는 해당 값 사용.
+ * 월급 오인 값(<1,500만원), 성과급 이상치(>2억) 제거.
+ */
+export function computeSalaryDistribution(jobs: Job[]): SalaryDistribution | null {
+  const values = extractValidSalaries(jobs);
+  if (values.length === 0) return null;
+  values.sort((a, b) => a - b);
+  const n = values.length;
+  // 선형 보간 없이 단순 index — 샘플 사이즈 작을 때 정확도보다 안정성 우선
+  const pct = (p: number) => values[Math.min(n - 1, Math.floor((n * p) / 100))];
+  return {
+    count: n,
+    min: Math.round(values[0]),
+    p25: Math.round(pct(25)),
+    median: Math.round(pct(50)),
+    p75: Math.round(pct(75)),
+    max: Math.round(values[n - 1]),
+    mean: Math.round(values.reduce((a, b) => a + b, 0) / n),
+  };
+}
+
+/** 공고 하나의 대표 연봉값(만원). 분포 상 percentile 계산용. */
+export function getJobRepresentativeSalary(job: Job): number | null {
+  const hasMin = job.salaryMin > 0;
+  const hasMax = job.salaryMax > 0;
+  if (hasMin && hasMax) return (job.salaryMin + job.salaryMax) / 2;
+  if (hasMax) return job.salaryMax;
+  if (hasMin) return job.salaryMin;
+  return null;
 }

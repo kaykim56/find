@@ -4,6 +4,7 @@ import { useState, useRef, useEffect, Suspense } from "react";
 import { useSearchParams } from "next/navigation";
 import { SITE_SCHEMAS } from "@/lib/site-schemas";
 import { consumePendingResume } from "@/lib/resume-transfer";
+import { saveResume } from "@/lib/resume-storage";
 import Link from "next/link";
 import ResumeLoadingAnimation from "@/components/ResumeLoadingAnimation";
 import { Document, Paragraph, TextRun, HeadingLevel, Packer } from "docx";
@@ -226,6 +227,15 @@ function ResumePageInner() {
           } else if (event.type === "done") {
             setSiteInfo(event.site);
             setStreamingText(fullText);
+            // 변환 성공 → 원본 이력서를 localStorage에 자동 저장
+            // (추후 /jobs/[id] 상세 페이지에서 합격률 분석에 사용)
+            if (typeof event.resumeText === "string" && event.resumeText.trim().length > 0) {
+              saveResume({
+                text: event.resumeText,
+                source: useFile ? "file" : "text",
+                fileName: useFile?.name,
+              });
+            }
             // 최종 파싱 — JSON 블록 추출 후 파싱
             let raw = fullText.replace(/```json\n?/g, "").replace(/```\n?/g, "").trim();
             // JSON 시작/끝 위치만 추출 (앞뒤 잡음 제거)

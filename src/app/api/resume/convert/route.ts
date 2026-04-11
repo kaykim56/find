@@ -1,7 +1,85 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { getSiteById } from "@/lib/site-schemas";
+import { getSupabase } from "@/lib/supabase";
+import { appendApplicantToSheet, isGoogleConfigured } from "@/lib/google";
 import { NextRequest } from "next/server";
 import { createHash } from "crypto";
+
+/** 이력서 텍스트에서 이름/이메일/휴대폰 추출. */
+function extractApplicantInfo(text: string): { name: string | null; email: string | null; phone: string | null } {
+  const emailMatch = text.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/);
+  const phoneMatch = text.match(/01[016789][\s-]?\d{3,4}[\s-]?\d{4}/);
+
+  let name: string | null = null;
+
+  // 1) "이름: 홍길동" / "성명: 홍길동" / "Name: John Doe" 패턴 (한 줄 내에서만)
+  const labeledMatch = text.match(/(?:^|\n)[ \t]*(?:이름|성명|Name)[ \t]*[:：][ \t]*([가-힣]{2,5}|[A-Za-z][A-Za-z ]{1,30}[A-Za-z])(?=[ \t]*(?:\n|$))/);
+  if (labeledMatch) {
+    name = labeledMatch[1].trim();
+  } else {
+    // 2) 첫 줄에 있는 한글 이름 단독 라인 (2~5자)
+    const firstLineMatch = text.match(/^[ \t]*([가-힣]{2,5})[ \t]*(?:\n|$)/);
+    if (firstLineMatch) name = firstLineMatch[1].trim();
+  }
+
+  return {
+    name,
+    email: emailMatch ? emailMatch[0] : null,
+    phone: phoneMatch ? phoneMatch[0].replace(/\s/g, "") : null,
+  };
+}
+
+/** Supabase + Google(Drive+Sheet)에 이력서/지원자 정보 저장. 실패해도 본 응답 흐름에 영향 없음. */
+async function saveResume(params: {
+  resumeText: string;
+  resumeHash: string;
+  siteId: string;
+  siteName: string;
+  convertedResult: unknown;
+  filename: string | null;
+  fileType: string | null;
+  fileBuffer: Buffer | null;
+  fileMimeType: string | null;
+}): Promise<void> {
+  const info = extractApplicantInfo(params.resumeText);
+
+  // 1. Supabase insert → 이력서 id 확보
+  let resumeId: string | null = null;
+  const supabase = getSupabase();
+  if (supabase) {
+    const { data, error } = await supabase
+      .from("resumes")
+      .insert({
+        applicant_name: info.name,
+        applicant_email: info.email,
+        applicant_phone: info.phone,
+        resume_text: params.resumeText,
+        resume_hash: params.resumeHash,
+        target_site_id: params.siteId,
+        target_site_name: params.siteName,
+        converted_result: params.convertedResult,
+        original_filename: params.filename,
+        file_type: params.fileType,
+      })
+      .select("id")
+      .single();
+
+    if (error) console.error("[supabase] resume save failed:", error.message);
+    else resumeId = data?.id ?? null;
+  }
+
+  // 2. Google Sheet에 행 추가 (Drive 업로드는 Service Account 용량 이슈로 스킵)
+  if (isGoogleConfigured()) {
+    await appendApplicantToSheet({
+      name: info.name,
+      email: info.email,
+      phone: info.phone,
+      siteName: params.siteName,
+      fileLink: null,
+      resumeId: resumeId ?? "",
+    });
+  }
+}
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
@@ -26,25 +104,33 @@ const SYSTEM_BLOCKS: Anthropic.Messages.TextBlockParam[] = [
   },
 ];
 
-async function extractText(file: File): Promise<string> {
+const MIME_BY_EXT: Record<string, string> = {
+  pdf: "application/pdf",
+  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  doc: "application/msword",
+  txt: "text/plain",
+};
+
+async function extractText(file: File): Promise<{ text: string; buffer: Buffer; mimeType: string }> {
   const buffer = Buffer.from(await file.arrayBuffer());
-  const ext = file.name.split(".").pop()?.toLowerCase();
+  const ext = file.name.split(".").pop()?.toLowerCase() ?? "";
+  const mimeType = MIME_BY_EXT[ext] ?? file.type ?? "application/octet-stream";
 
   if (ext === "pdf") {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const pdfParse = require("pdf-parse");
     const result = await pdfParse(buffer);
-    return result.text;
+    return { text: result.text, buffer, mimeType };
   }
 
   if (ext === "docx" || ext === "doc") {
     const mammoth = await import("mammoth");
     const result = await mammoth.extractRawText({ buffer });
-    return result.value;
+    return { text: result.value, buffer, mimeType };
   }
 
   if (ext === "txt") {
-    return buffer.toString("utf-8");
+    return { text: buffer.toString("utf-8"), buffer, mimeType };
   }
 
   throw new Error(`지원하지 않는 파일 형식입니다: .${ext} (PDF, DOCX, TXT만 지원)`);
@@ -61,6 +147,10 @@ export async function POST(request: NextRequest) {
 
   let resumeText = "";
   let targetSiteId = "";
+  let originalFilename: string | null = null;
+  let fileType: string | null = null;
+  let fileBuffer: Buffer | null = null;
+  let fileMimeType: string | null = null;
 
   try {
     const formData = await request.formData();
@@ -72,9 +162,15 @@ export async function POST(request: NextRequest) {
       if (file.size > 10 * 1024 * 1024) {
         return Response.json({ error: "파일 크기는 10MB 이하만 가능합니다." }, { status: 400 });
       }
-      resumeText = await extractText(file);
+      const extracted = await extractText(file);
+      resumeText = extracted.text;
+      fileBuffer = extracted.buffer;
+      fileMimeType = extracted.mimeType;
+      originalFilename = file.name;
+      fileType = file.name.split(".").pop()?.toLowerCase() ?? null;
     } else if (text) {
       resumeText = text;
+      fileType = "text";
     } else {
       return Response.json({ error: "파일 또는 텍스트를 입력해주세요." }, { status: 400 });
     }
@@ -93,8 +189,21 @@ export async function POST(request: NextRequest) {
 
   // ── 캐시 히트 → 즉시 반환 ──
   const key = cacheKey(resumeText, targetSiteId);
+  const resumeHash = createHash("md5").update(resumeText).digest("hex");
   const cached = responseCache.get(key);
   if (cached && Date.now() - cached.ts < CACHE_TTL) {
+    // 캐시 히트여도 DB/구글에는 저장 (유저별 지원 이력 기록)
+    saveResume({
+      resumeText,
+      resumeHash,
+      siteId: site.id,
+      siteName: site.name,
+      convertedResult: cached.result,
+      filename: originalFilename,
+      fileType,
+      fileBuffer,
+      fileMimeType,
+    }).catch((e) => console.error("[save] cached save error:", e));
     return Response.json({ result: cached.result, site: cached.site });
   }
 
@@ -121,14 +230,37 @@ export async function POST(request: NextRequest) {
 
         await response.finalMessage();
 
-        // 캐시에 저장
+        // 캐시에 저장 + Supabase에 저장
+        let parsedResult: unknown = null;
         try {
           const raw = fullText.replace(/```json\n?/g, "").replace(/```\n?/g, "").trim();
-          const parsed = JSON.parse(raw);
-          responseCache.set(key, { result: parsed, site: { id: site.id, name: site.name, color: site.color }, ts: Date.now() });
+          parsedResult = JSON.parse(raw);
+          responseCache.set(key, { result: parsedResult, site: { id: site.id, name: site.name, color: site.color }, ts: Date.now() });
         } catch { /* 파싱 실패 시 캐시 안 함 */ }
 
-        controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "done", site: { id: site.id, name: site.name, color: site.color } })}\n\n`));
+        // Supabase + Google 저장 (실패해도 응답 영향 없음)
+        saveResume({
+          resumeText,
+          resumeHash,
+          siteId: site.id,
+          siteName: site.name,
+          convertedResult: parsedResult,
+          filename: originalFilename,
+          fileType,
+          fileBuffer,
+          fileMimeType,
+        }).catch((e) => console.error("[save] save error:", e));
+
+        // 클라이언트가 localStorage에 저장할 수 있도록 원본 이력서 텍스트를 함께 전달
+        controller.enqueue(
+          encoder.encode(
+            `data: ${JSON.stringify({
+              type: "done",
+              site: { id: site.id, name: site.name, color: site.color },
+              resumeText,
+            })}\n\n`
+          )
+        );
         controller.close();
       } catch (err) {
         const msg = (err as Error).message;

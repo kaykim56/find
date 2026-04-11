@@ -82,14 +82,43 @@ function useTypingPlaceholder() {
 }
 
 function parseQuery(query: string): { role: string; salary: string; region: string } {
-  const salaryMatch = query.match(/(\d{3,5})/);
-  const salary = salaryMatch ? salaryMatch[1] : "3000";
+  // 급여 파싱 — 한국어 표현 지원
+  // 우선순위: "N천만원" > "N,XXX만원" > "N억" > 단순 3~5자리 숫자
+  let salary = "3000";
+
+  // "5천만원", "5천" → 5000
+  const thousandMatch = query.match(/(\d+)\s*천\s*만?\s*원?/);
+  if (thousandMatch) {
+    salary = String(Number(thousandMatch[1]) * 1000);
+  } else {
+    // "1억", "1.5억" → 10000, 15000
+    const eokMatch = query.match(/(\d+(?:\.\d+)?)\s*억/);
+    if (eokMatch) {
+      salary = String(Math.round(Number(eokMatch[1]) * 10000));
+    } else {
+      // "5,000만원" → 5000
+      const commaMatch = query.match(/(\d+),(\d{3})\s*만?\s*원?/);
+      if (commaMatch) {
+        salary = commaMatch[1] + commaMatch[2];
+      } else {
+        // 단순 3~5자리 숫자 (연차 "5년"은 제외)
+        const directMatch = query.match(/(?<!년\s*)(\d{3,5})\s*만?\s*원?/);
+        if (directMatch) salary = directMatch[1];
+      }
+    }
+  }
 
   const region = REGIONS.find((r) => query.includes(r)) ?? "서울";
 
+  // 역할 추출: 숫자, 지역, "연봉/만원/이상/이하", "N년차" 제거
   const role = query
-    .replace(/\d{3,5}만?원?/, "")
+    .replace(/\d+\s*천\s*만?\s*원?/g, "")
+    .replace(/\d+(?:\.\d+)?\s*억/g, "")
+    .replace(/\d+,\d{3}\s*만?\s*원?/g, "")
+    .replace(/\d{3,5}\s*만?\s*원?/g, "")
+    .replace(/\d+\s*년\s*차?/g, "")
     .replace(region, "")
+    .replace(/\s*(연봉|이상|이하|정도|쯤)\s*/g, " ")
     .replace(/[·•,\/]/g, " ")
     .replace(/\s+/g, " ")
     .trim() || query.trim();

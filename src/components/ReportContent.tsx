@@ -1,8 +1,10 @@
 "use client";
 
 import { useSearchParams } from "next/navigation";
+import Link from "next/link";
 import { useEffect, useState } from "react";
 import type { MatchResult } from "@/lib/jobs";
+import { saveJobResults } from "@/lib/job-session";
 import PaymentModal from "./PaymentModal";
 
 export default function ReportContent() {
@@ -14,7 +16,8 @@ export default function ReportContent() {
   const [results, setResults] = useState<MatchResult[]>([]);
   const [loading, setLoading] = useState(true);
   const [showPayment, setShowPayment] = useState(false);
-  const [unlocked, setUnlocked] = useState(false);
+  // BM(결제 잠금) 기능 임시 비활성화 — 모든 순위 공개
+  const [unlocked, setUnlocked] = useState(true);
   const [dataSource, setDataSource] = useState<"real" | "mock">("mock");
   const [totalJobs, setTotalJobs] = useState(0);
 
@@ -27,9 +30,18 @@ export default function ReportContent() {
           body: JSON.stringify({ role, salary, region }),
         });
         const data = await res.json();
-        setResults(data.results || []);
+        const matched: MatchResult[] = data.results || [];
+        // 시급(hourly) 공고는 연봉 공고 뒤로 밀기 — 기존 점수 순서는 그룹 내에서 유지
+        const sorted = [...matched].sort((a, b) => {
+          const ah = isHourlyWage(a.job.salary) ? 1 : 0;
+          const bh = isHourlyWage(b.job.salary) ? 1 : 0;
+          return ah - bh;
+        });
+        setResults(sorted);
         setDataSource(data.dataSource ?? "mock");
         setTotalJobs(data.totalJobs ?? 0);
+        // 상세 페이지에서 id로 단건 조회할 수 있도록 세션에 저장
+        saveJobResults(matched, { role, salary, region });
       } catch {
         setResults([]);
       } finally {
@@ -134,11 +146,9 @@ export default function ReportContent() {
                   ))}
                 </div>
                 <h2 className="text-xl font-bold text-foreground/90">
-                  {result.job.url && result.job.url !== "#" ? (
-                    <a href={result.job.url} target="_blank" rel="noopener noreferrer" className="hover:text-accent-light transition-colors">
-                      {result.job.title}
-                    </a>
-                  ) : result.job.title}
+                  <Link href={`/jobs/${encodeURIComponent(result.job.id)}`} className="hover:text-accent-light transition-colors">
+                    {result.job.title}
+                  </Link>
                 </h2>
                 <p className="text-sm text-foreground/50">
                   {result.job.company}
@@ -157,7 +167,7 @@ export default function ReportContent() {
                 {result.job.location}
               </span>
               <span className="px-2 py-1 text-xs rounded-lg bg-success/10 text-success">
-                {result.job.salary}
+                {cleanSalaryDisplay(result.job.salary)}
               </span>
               <span className="px-2 py-1 text-xs rounded-lg bg-warning/10 text-warning">
                 {result.job.type}
@@ -231,6 +241,25 @@ export default function ReportContent() {
                 </a>
               </div>
             )}
+
+            <div className="flex flex-wrap gap-2 pt-1">
+              <Link
+                href={`/jobs/${encodeURIComponent(result.job.id)}`}
+                className="px-4 py-2 text-xs sm:text-sm rounded-lg glow-btn text-white font-medium"
+              >
+                AI 상세 분석 보기
+              </Link>
+              {result.job.url && result.job.url !== "#" && (
+                <a
+                  href={result.job.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="px-4 py-2 text-xs sm:text-sm rounded-lg border border-card-border text-foreground/60 hover:text-foreground/80 hover:border-foreground/40 transition-colors"
+                >
+                  원문 공고 보기 ↗
+                </a>
+              )}
+            </div>
           </div>
         ))}
       </div>
@@ -265,21 +294,26 @@ export default function ReportContent() {
               }`}
             >
               <div className="flex items-start justify-between gap-4">
-                <div>
-                  <div className="flex items-center gap-2 mb-1">
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2 mb-1 flex-wrap">
                     <span className="text-xs text-foreground/30 font-mono">
                       #{idx + 4}
                     </span>
-                    <h3 className="font-bold text-foreground/90">
-                      {result.job.title}
-                    </h3>
+                    {(result.job.sources ?? (result.job.source ? [result.job.source] : [])).map((src) => (
+                      <SourceBadge key={src} source={src} />
+                    ))}
                   </div>
+                  <h3 className="font-bold text-foreground/90">
+                    <Link href={`/jobs/${encodeURIComponent(result.job.id)}`} className="hover:text-accent-light transition-colors">
+                      {result.job.title}
+                    </Link>
+                  </h3>
                   <p className="text-sm text-foreground/50">
                     {result.job.company} &middot; {result.job.location}
                   </p>
                   <div className="flex flex-wrap gap-1.5 mt-2">
                     <span className="px-2 py-0.5 text-xs rounded-lg bg-success/10 text-success">
-                      {result.job.salary}
+                      {cleanSalaryDisplay(result.job.salary)}
                     </span>
                     <span className="px-2 py-0.5 text-xs rounded-lg bg-warning/10 text-warning">
                       {result.job.type}
@@ -290,6 +324,21 @@ export default function ReportContent() {
                       </span>
                     )}
                   </div>
+                  {(result.job.additionalUrls ?? []).length > 0 && (
+                    <div className="flex flex-wrap gap-2 mt-2">
+                      {(result.job.additionalUrls ?? []).map((extra) => (
+                        <a
+                          key={extra.source}
+                          href={extra.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-xs text-foreground/40 underline hover:text-accent-light"
+                        >
+                          {sourceLabel(extra.source)} 공고 보기
+                        </a>
+                      ))}
+                    </div>
+                  )}
                 </div>
                 <div className="text-right shrink-0">
                   <div className="text-lg font-bold text-accent-light">
@@ -375,6 +424,28 @@ export default function ReportContent() {
       )}
     </div>
   );
+}
+
+function isHourlyWage(salary: string | undefined | null): boolean {
+  if (!salary) return false;
+  return /시급|시간급|\/\s*시간|per\s*hour|hourly/i.test(salary);
+}
+
+/**
+ * 사람인 등 일부 스크래퍼가 salary 필드에 최저임금 안내·주 근무시간 등
+ * 장문의 부가 설명을 포함하는 경우를 제거해 핵심 금액만 남긴다.
+ * 예: "연봉 3,232 만원 (주 40시간) 상세근무 시간 주 40시간 기준 최저임금은..."
+ *   → "연봉 3,232 만원"
+ */
+function cleanSalaryDisplay(salary: string | undefined | null): string {
+  if (!salary) return "";
+  return salary
+    .replace(/\(주\s*\d+\s*시간\)[\s\S]*/i, "") // "(주 40시간) ..." 이후 절단
+    .replace(/상세\s*근무[\s\S]*/i, "")           // "상세근무 시간..." 이후 절단
+    .replace(/최저임금[\s\S]*/i, "")              // "최저임금은..." 이후 절단
+    .replace(/\(단[\s\S]*/i, "")                  // "(단, 이는..." 이후 절단
+    .replace(/\s+/g, " ")                         // 중복 공백 정리
+    .trim();
 }
 
 function getAllMissingSkills(results: MatchResult[]): string[] {

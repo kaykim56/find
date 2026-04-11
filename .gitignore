@@ -43,6 +43,9 @@ next-env.d.ts
 # scraped data
 .scraped-jobs.json
 
+# GCP service account keys
+/gcp/
+
 # personal files
 *.docx
 *.hwp
