@@ -5,28 +5,40 @@ import path from "node:path";
 import { Readable } from "node:stream";
 
 const KEY_PATH = process.env.GOOGLE_SERVICE_ACCOUNT_KEY_PATH;
+const KEY_JSON = process.env.GOOGLE_SERVICE_ACCOUNT_KEY_JSON;
 const FOLDER_ID = process.env.GOOGLE_DRIVE_FOLDER_ID;
 const SHEET_ID = process.env.GOOGLE_SHEET_ID;
 
 let cachedClients: { drive: drive_v3.Drive; sheets: sheets_v4.Sheets } | null = null;
 
 function getClients(): { drive: drive_v3.Drive; sheets: sheets_v4.Sheets } | null {
-  if (!KEY_PATH || !FOLDER_ID || !SHEET_ID) return null;
+  if ((!KEY_PATH && !KEY_JSON) || !FOLDER_ID || !SHEET_ID) return null;
   if (cachedClients) return cachedClients;
 
-  const absKey = path.isAbsolute(KEY_PATH) ? KEY_PATH : path.resolve(process.cwd(), KEY_PATH);
-  if (!fs.existsSync(absKey)) {
-    console.warn(`[google] key file not found: ${absKey}`);
-    return null;
-  }
+  const scopes = [
+    "https://www.googleapis.com/auth/drive",
+    "https://www.googleapis.com/auth/spreadsheets",
+  ];
 
-  const auth = new google.auth.GoogleAuth({
-    keyFile: absKey,
-    scopes: [
-      "https://www.googleapis.com/auth/drive",
-      "https://www.googleapis.com/auth/spreadsheets",
-    ],
-  });
+  // 1순위: JSON 환경변수 (Vercel 등 서버리스 환경)
+  // 2순위: 파일 경로 (로컬 개발)
+  let auth: InstanceType<typeof google.auth.GoogleAuth>;
+  if (KEY_JSON) {
+    try {
+      const credentials = JSON.parse(KEY_JSON);
+      auth = new google.auth.GoogleAuth({ credentials, scopes });
+    } catch (err) {
+      console.warn("[google] GOOGLE_SERVICE_ACCOUNT_KEY_JSON parse failed:", (err as Error).message);
+      return null;
+    }
+  } else {
+    const absKey = path.isAbsolute(KEY_PATH!) ? KEY_PATH! : path.resolve(process.cwd(), KEY_PATH!);
+    if (!fs.existsSync(absKey)) {
+      console.warn(`[google] key file not found: ${absKey}`);
+      return null;
+    }
+    auth = new google.auth.GoogleAuth({ keyFile: absKey, scopes });
+  }
 
   cachedClients = {
     drive: google.drive({ version: "v3", auth }),
@@ -107,5 +119,5 @@ export async function appendApplicantToSheet(params: {
 }
 
 export function isGoogleConfigured(): boolean {
-  return Boolean(KEY_PATH && FOLDER_ID && SHEET_ID);
+  return Boolean((KEY_PATH || KEY_JSON) && FOLDER_ID && SHEET_ID);
 }
