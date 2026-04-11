@@ -2,7 +2,8 @@
 import { loadCronJobs } from "../src/lib/cron-jobs";
 import { matchJobs } from "../src/lib/jobs";
 
-const jobs = loadCronJobs();
+async function main() {
+const jobs = await loadCronJobs();
 console.log(`로드된 공고: ${jobs.length}`);
 
 const frontendSample = jobs.filter(j => j.title.includes("프론트엔드")).slice(0, 3);
@@ -29,3 +30,6 @@ for (const t of tests) {
     console.log(`${i+1}. [${r.score}] ${good} ${r.job.title.slice(0,40)} | ${r.job.company.slice(0,15)} | ${salaryInfo} | ${r.job.location}`);
   });
 }
+}
+
+main().catch(console.error);

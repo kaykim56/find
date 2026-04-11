@@ -43,7 +43,7 @@ export async function POST(request: NextRequest) {
   if (!region) region = job.location.split(" ")[0] ?? "";
 
   // 공고 풀 로드 — /api/match 와 동일한 소스 사용
-  const cronJobs = loadCronJobs();
+  const cronJobs = await loadCronJobs();
   const cachedJobs = getCachedJobs();
   let jobList: Job[];
   if (cronJobs.length > 0 || cachedJobs.length > 0) {

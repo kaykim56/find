@@ -19,8 +19,8 @@ export async function POST(request: NextRequest) {
 
   const desiredSalary = Number(salary);
 
-  // 소스 1: 크론잡이 수집한 공고 (4개 플랫폼 × 11개 포지션)
-  const cronJobs = loadCronJobs();
+  // 소스 1: 크론잡이 수집한 공고 (4개 플랫폼 × 11개 포지션) — Supabase에서 로드
+  const cronJobs = await loadCronJobs();
   // 소스 2: 실시간 스크래핑 캐시
   const cachedJobs = getCachedJobs();
 
