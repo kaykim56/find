@@ -193,17 +193,22 @@ export async function POST(request: NextRequest) {
   const cached = responseCache.get(key);
   if (cached && Date.now() - cached.ts < CACHE_TTL) {
     // 캐시 히트여도 DB/구글에는 저장 (유저별 지원 이력 기록)
-    saveResume({
-      resumeText,
-      resumeHash,
-      siteId: site.id,
-      siteName: site.name,
-      convertedResult: cached.result,
-      filename: originalFilename,
-      fileType,
-      fileBuffer,
-      fileMimeType,
-    }).catch((e) => console.error("[save] cached save error:", e));
+    // await로 기다려야 serverless 환경에서 함수가 종료되기 전에 저장 완료
+    try {
+      await saveResume({
+        resumeText,
+        resumeHash,
+        siteId: site.id,
+        siteName: site.name,
+        convertedResult: cached.result,
+        filename: originalFilename,
+        fileType,
+        fileBuffer,
+        fileMimeType,
+      });
+    } catch (e) {
+      console.error("[save] cached save error:", e);
+    }
     return Response.json({ result: cached.result, site: cached.site });
   }
 
@@ -238,18 +243,22 @@ export async function POST(request: NextRequest) {
           responseCache.set(key, { result: parsedResult, site: { id: site.id, name: site.name, color: site.color }, ts: Date.now() });
         } catch { /* 파싱 실패 시 캐시 안 함 */ }
 
-        // Supabase + Google 저장 (실패해도 응답 영향 없음)
-        saveResume({
-          resumeText,
-          resumeHash,
-          siteId: site.id,
-          siteName: site.name,
-          convertedResult: parsedResult,
-          filename: originalFilename,
-          fileType,
-          fileBuffer,
-          fileMimeType,
-        }).catch((e) => console.error("[save] save error:", e));
+        // Supabase + Google 저장 — await로 완료 보장 (serverless 환경에서 fire-and-forget은 함수 종료 시 잘림)
+        try {
+          await saveResume({
+            resumeText,
+            resumeHash,
+            siteId: site.id,
+            siteName: site.name,
+            convertedResult: parsedResult,
+            filename: originalFilename,
+            fileType,
+            fileBuffer,
+            fileMimeType,
+          });
+        } catch (e) {
+          console.error("[save] save error:", e);
+        }
 
         // 클라이언트가 localStorage에 저장할 수 있도록 원본 이력서 텍스트를 함께 전달
         controller.enqueue(
