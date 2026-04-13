@@ -597,3 +597,101 @@ export function getJobRepresentativeSalary(job: Job): number | null {
   if (hasMin) return job.salaryMin;
   return null;
 }
+
+// ── 경력 구간별 연봉 밴드 ──────────────────────────────────
+
+/** 경력 구간을 고정 버킷으로 정규화. */
+const EXPERIENCE_BUCKETS = [
+  { label: "신입", min: 0, max: 1 },
+  { label: "1~3년", min: 1, max: 3 },
+  { label: "3~5년", min: 3, max: 5 },
+  { label: "5~10년", min: 5, max: 10 },
+  { label: "10년+", min: 10, max: Infinity },
+] as const;
+
+export interface ExperienceSalaryBand {
+  label: string;
+  minYears: number;
+  maxYears: number;
+  sampleSize: number;
+  median: number;
+  p25: number;
+  p75: number;
+}
+
+/**
+ * 같은 role+region 공고를 경력 구간별로 그룹핑해 연봉 분포를 계산.
+ * experience band 필터를 무시하고 전체를 모아야 하므로
+ * findSimilarJobs와 별도 호출.
+ */
+export function groupSalaryByExperience(
+  targetJob: Job,
+  role: string,
+  region: string,
+  jobList: Job[]
+): ExperienceSalaryBand[] {
+  const roleTerms = expandRole(role);
+  const targetType = targetJob.type;
+
+  // role+region+고용형태만 필터 (experience band 필터 제거)
+  const pool = jobList.filter((j) => {
+    if (j.id === targetJob.id) return false;
+    if (scoreRole(j, roleTerms) === 0) return false;
+    if (region && scoreRegion(j, region) === 0) return false;
+    if (targetType && j.type && j.type !== targetType) return false;
+    return true;
+  });
+
+  // 각 공고를 버킷에 할당 (하나의 공고가 여러 버킷에 걸칠 수 있음)
+  const bucketJobs: Map<string, number[]> = new Map();
+  for (const bucket of EXPERIENCE_BUCKETS) {
+    bucketJobs.set(bucket.label, []);
+  }
+
+  for (const j of pool) {
+    const salary = getJobRepresentativeSalary(j);
+    if (salary == null || salary < SALARY_VALID_MIN || salary > SALARY_VALID_MAX) continue;
+
+    const band = extractExperienceBand(j.tags, j.title);
+    if (!band) continue;
+    // "경력무관"/"any" 공고는 모든 버킷에 걸려 노이즈를 만들므로 제외
+    if (band.kind === "any") continue;
+
+    // maxYears가 비현실적으로 큰 경우 (예: 3~100년) → open-ended로 취급
+    const effectiveMax = band.maxYears >= 30 ? Infinity : band.maxYears;
+
+    for (const bucket of EXPERIENCE_BUCKETS) {
+      // 공고의 경력 범위와 버킷이 겹치면 할당
+      if (band.minYears <= bucket.max && effectiveMax >= bucket.min) {
+        bucketJobs.get(bucket.label)!.push(salary);
+      }
+    }
+  }
+
+  const raw: ExperienceSalaryBand[] = [];
+  for (const bucket of EXPERIENCE_BUCKETS) {
+    const values = ratioFilter(bucketJobs.get(bucket.label)!);
+    if (values.length < 2) continue;
+    values.sort((a, b) => a - b);
+    const n = values.length;
+    const pct = (p: number) => values[Math.min(n - 1, Math.floor((n * p) / 100))];
+    raw.push({
+      label: bucket.label,
+      minYears: bucket.min,
+      maxYears: bucket.max,
+      sampleSize: n,
+      median: Math.round(pct(50)),
+      p25: Math.round(pct(25)),
+      p75: Math.round(pct(75)),
+    });
+  }
+
+  // 교차 검증: 전체 밴드 median 중간값을 기준으로 3배 이상 벗어난 밴드 제거
+  // (예: 신입이 1억대 — 데이터 오류)
+  if (raw.length >= 2) {
+    const medians = raw.map((b) => b.median).sort((a, b) => a - b);
+    const globalMedian = medians[Math.floor(medians.length / 2)];
+    return raw.filter((b) => b.median <= globalMedian * 2.5 && b.median >= globalMedian * 0.3);
+  }
+  return raw;
+}

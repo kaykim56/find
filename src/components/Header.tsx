@@ -8,6 +8,12 @@ export default function Header() {
           Find
         </Link>
         <nav className="flex items-center gap-4 text-sm text-foreground/60">
+          <Link
+            href="/resume"
+            className="hidden sm:inline hover:text-foreground/90 transition-colors"
+          >
+            이력서 변환
+          </Link>
           <span className="hidden sm:inline">커리어 편집샵</span>
           <span className="px-3 py-1 rounded-full bg-accent/20 text-accent-light text-xs font-medium">
             Beta

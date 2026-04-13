@@ -733,7 +733,7 @@ function FieldItem({ field, fieldId, copiedField, onCopy }: {
       <div className="flex items-center justify-between">
         <p className="text-[11px] text-foreground/35 font-medium tracking-wide">{field.name}</p>
         <div className="flex items-center gap-2.5">
-          {field.maxLength && (
+          {field.maxLength && isLong && (
             <span className="text-[10px] text-foreground/20">{field.value.length}/{field.maxLength}</span>
           )}
           <button

@@ -3,6 +3,7 @@ import {
   computeSalaryDistribution,
   extractValidSalaries,
   getJobRepresentativeSalary,
+  groupSalaryByExperience,
   MOCK_JOBS,
   type Job,
   type SalaryDistribution,
@@ -64,12 +65,16 @@ export async function POST(request: NextRequest) {
     percentile = Math.round((below / validSamples.length) * 100);
   }
 
+  // 경력 구간별 연봉 밴드 (experience band 필터 해제 상태로 전체 그룹핑)
+  const experienceBands = groupSalaryByExperience(job, role, region, jobList);
+
   return Response.json({
     stats,
     sampleSize: stats?.count ?? 0,         // 이상치 제거 후 유효 샘플
     totalSimilar: similar.length,           // 필터링 전 전체 유사 공고 수
     thisJobValue: thisValue,
     percentile,
+    experienceBands,
     meta: {
       role,
       region,

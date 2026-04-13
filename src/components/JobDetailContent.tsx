@@ -7,79 +7,6 @@ import type { MatchResult, Job } from "@/lib/jobs";
 import { getJobById, getStoredQuery } from "@/lib/job-session";
 import { getResume, type SavedResume } from "@/lib/resume-storage";
 
-// ── 연봉 정보 분석 ──
-// 공고 salaryMin/Max 상태에 따라 케이스로 분기한다.
-// 모든 수치는 공고에 명시된 값만 사용. 연차별 선형 분할(가짜 주니어/시니어 split) 없음.
-//
-// range 케이스에서는 공고의 salary 범위 전체를 그대로 보여주고,
-// 태그에서 파싱한 경력 요건(ExperienceBand)을 4단계 타임라인에 하이라이트로 표시.
-import {
-  extractExperienceBand as parseBand,
-  overlapBands as overlapBandsLib,
-  type ExperienceBand,
-} from "@/lib/jobs";
-
-interface CareerTier {
-  label: string;
-  years: string;
-  band: { minYears: number; maxYears: number };
-  applicable: boolean;
-}
-
-const CANONICAL_TIERS: { label: string; years: string; band: { minYears: number; maxYears: number } }[] = [
-  { label: "신입", years: "0~1년", band: { minYears: 0, maxYears: 1 } },
-  { label: "주니어", years: "2~3년", band: { minYears: 2, maxYears: 3 } },
-  { label: "미들", years: "4~6년", band: { minYears: 4, maxYears: 6 } },
-  { label: "시니어", years: "7년+", band: { minYears: 7, maxYears: Number.POSITIVE_INFINITY } },
-];
-
-type SalaryInfo =
-  | {
-      kind: "range";
-      min: number;
-      max: number;
-      tiers: CareerTier[];
-      jobBand: ExperienceBand | null; // 공고가 명시한 경력 (없으면 null)
-    }
-  | { kind: "ceiling"; max: number } // "~3,250만원" 상한만 제시
-  | { kind: "floor"; min: number }   // "3,000만원~" 하한만 제시
-  | { kind: "fixed"; value: number } // 단일값 고정
-  | { kind: "none" };                // 협의/정보 없음
-
-function analyzeSalary(job: Job): SalaryInfo {
-  const hasMin = job.salaryMin > 0;
-  const hasMax = job.salaryMax > 0;
-
-  // 스크래퍼가 단일값으로만 저장하는 경우(min==max), 원본 salary 문자열의
-  // `~` 위치나 "이상/이하" 표현으로 ceiling/floor를 재판단한다.
-  const salaryStr = job.salary ?? "";
-  const isCeilingStr = /~\s*\d/.test(salaryStr) || /이하/.test(salaryStr);
-  const isFloorStr = /\d[^~]*~\s*$/.test(salaryStr) || /이상/.test(salaryStr);
-
-  if (hasMin && hasMax && job.salaryMax > job.salaryMin) {
-    const jobBand = parseBand(job.tags, job.title);
-    const tiers: CareerTier[] = CANONICAL_TIERS.map((t) => {
-      const tierBand: ExperienceBand = {
-        minYears: t.band.minYears,
-        maxYears: t.band.maxYears,
-        kind: "range",
-        label: t.years,
-      };
-      // jobBand가 null이면 "정보 없음" — 전 구간 applicable로 두되, UI에서 경고 표시
-      const applicable = jobBand ? overlapBandsLib(tierBand, jobBand) : true;
-      return { label: t.label, years: t.years, band: t.band, applicable };
-    });
-    return { kind: "range", min: job.salaryMin, max: job.salaryMax, tiers, jobBand };
-  }
-  if (hasMin && hasMax && job.salaryMin === job.salaryMax) {
-    if (isCeilingStr) return { kind: "ceiling", max: job.salaryMax };
-    if (isFloorStr) return { kind: "floor", min: job.salaryMin };
-    return { kind: "fixed", value: job.salaryMin };
-  }
-  if (hasMax && !hasMin) return { kind: "ceiling", max: job.salaryMax };
-  if (hasMin && !hasMax) return { kind: "floor", min: job.salaryMin };
-  return { kind: "none" };
-}
 
 /**
  * 만원 단위 숫자를 한국어 연봉 표기로 변환.
@@ -102,13 +29,6 @@ function formatSalary(manwon: number, withApprox: boolean = true): string {
 // 기존 호출 호환용 alias
 const formatKRW = (m: number) => formatSalary(m, true);
 
-/** 공고 태그에서 경력 요건을 추출 (예: "경력2년↑", "신입", "경력무관") */
-function extractExperience(tags: string[]): string | null {
-  for (const t of tags) {
-    if (/경력|신입|무관/.test(t)) return t;
-  }
-  return null;
-}
 
 // ── 유사 공고 연봉 분포 응답 타입 ──
 interface SalaryDistributionStats {
@@ -120,12 +40,23 @@ interface SalaryDistributionStats {
   max: number;
   mean: number;
 }
+interface ExperienceSalaryBand {
+  label: string;
+  minYears: number;
+  maxYears: number;
+  sampleSize: number;
+  median: number;
+  p25: number;
+  p75: number;
+}
+
 interface SimilarSalaryResponse {
   stats: SalaryDistributionStats | null;
   sampleSize: number;     // 이상치 제거 후 유효 샘플
   totalSimilar: number;   // 필터링 전 전체 유사 공고
   thisJobValue: number | null;
   percentile: number | null;
+  experienceBands: ExperienceSalaryBand[];
   meta: {
     role: string;
     region: string;
@@ -360,7 +291,6 @@ export default function JobDetailContent() {
   }
 
   const { job } = match;
-  const salaryInfo = analyzeSalary(job);
   const analysis = tryParseAnalysis(analysisRaw);
 
   // 리포트로 돌아갈 때 원래 검색 쿼리를 복원 (없으면 홈으로 fallback)
@@ -406,6 +336,9 @@ export default function JobDetailContent() {
         </div>
       </header>
 
+      {/* AI 요약 */}
+      <SummaryCard phase={summaryPhase} text={summary} error={summaryError} />
+
       {/* 합격률 분석 섹션 (이력서 있을 때) 또는 CTA */}
       <MatchAnalysisCard
         hasResume={!!savedResume}
@@ -415,14 +348,11 @@ export default function JobDetailContent() {
         savedResume={savedResume}
       />
 
-      {/* 연봉 정보 */}
-      <SalaryCard job={job} info={salaryInfo} />
-
-      {/* 유사 공고 연봉 분포 (실제 데이터 집계) */}
+      {/* 유사 공고 대비 연봉 비교 */}
       <SimilarSalaryCard phase={similarPhase} data={similarData} />
 
-      {/* AI 요약 */}
-      <SummaryCard phase={summaryPhase} text={summary} error={summaryError} />
+      {/* 경력 구간별 연봉 밴드 */}
+      <ExperienceSalaryChart phase={similarPhase} data={similarData} />
 
       {/* 하단 원문 CTA */}
       {job.url && job.url !== "#" && (
@@ -441,260 +371,7 @@ export default function JobDetailContent() {
   );
 }
 
-// ── 연봉 카드 (4가지 케이스 분기) ───────────────────
-function SalaryCard({ job, info }: { job: Job; info: SalaryInfo }) {
-  const [showDisclaimer, setShowDisclaimer] = useState(false);
-  const experience = extractExperience(job.tags);
-
-  const title = info.kind === "range" ? "💰 공고 연봉 범위" : "💰 연봉 정보";
-  const badge = "공고 명시 데이터";
-
-  return (
-    <section className="job-card rounded-2xl bg-card-bg p-5 sm:p-6 space-y-4">
-      <div className="flex items-center justify-between gap-2 flex-wrap">
-        <h2 className="text-lg font-bold text-foreground/90">{title}</h2>
-        <span
-          className={`px-2 py-0.5 text-[10px] rounded font-bold uppercase tracking-wide ${
-            info.kind === "range"
-              ? "bg-warning/15 text-warning"
-              : "bg-accent/15 text-accent-light"
-          }`}
-        >
-          {badge}
-        </span>
-      </div>
-
-      {/* 공고 명시 원본 */}
-      <div className="flex items-center justify-between gap-3 p-3 rounded-lg bg-card-border/30 text-sm">
-        <span className="text-foreground/40 text-xs">공고 명시</span>
-        <span className="text-foreground/90 font-medium text-right">{job.salary}</span>
-      </div>
-
-      {/* 고용 조건 칩 */}
-      <div className="flex flex-wrap gap-1.5">
-        <span className="px-2 py-1 text-[11px] rounded-lg bg-warning/10 text-warning">
-          {job.type}
-        </span>
-        {experience && (
-          <span className="px-2 py-1 text-[11px] rounded-lg bg-accent/10 text-accent-light">
-            {experience}
-          </span>
-        )}
-        <span className="px-2 py-1 text-[11px] rounded-lg bg-foreground/5 text-foreground/60">
-          {job.location}
-        </span>
-      </div>
-
-      {/* 케이스별 본문 */}
-      {info.kind === "range" && <RangeTiers info={info} />}
-      {info.kind === "fixed" && <FixedDisplay value={info.value} />}
-      {info.kind === "ceiling" && <BoundDisplay kind="ceiling" value={info.max} />}
-      {info.kind === "floor" && <BoundDisplay kind="floor" value={info.min} />}
-      {info.kind === "none" && <NegotiableDisplay />}
-
-      <button
-        type="button"
-        onClick={() => setShowDisclaimer((v) => !v)}
-        className="text-[11px] text-foreground/40 hover:text-foreground/70 underline"
-      >
-        {showDisclaimer ? "▲ 디스클레이머 접기" : "ⓘ 이 숫자는 어떻게 해석해야 하나요?"}
-      </button>
-
-      {showDisclaimer && (
-        <div className="p-3 rounded-lg bg-warning/5 border border-warning/20 text-[11px] text-foreground/60 leading-relaxed space-y-1.5">
-          {info.kind === "range" ? (
-            <p>
-              공고에 명시된 급여 범위(<b>{job.salary}</b>)를 그대로 표시합니다.
-              4단계 경력 타임라인은 공고가 명시한 <b>요구 연차</b>에 해당하는
-              구간만 하이라이트되며, 범위 내 숫자를 연차별로 쪼개지 않습니다.
-            </p>
-          ) : info.kind === "ceiling" ? (
-            <p>
-              이 공고는 상한만 제시됐습니다. 실제 시작 연봉은 회사 내부 기준이며
-              공개되지 않습니다.
-            </p>
-          ) : info.kind === "floor" ? (
-            <p>
-              이 공고는 하한만 제시됐습니다. 실제 상한은 경력·협상에 따라 달라질
-              수 있으며 공고에는 명시돼 있지 않습니다.
-            </p>
-          ) : info.kind === "fixed" ? (
-            <p>
-              이 공고는 단일 금액을 명시했습니다. 경력 인정·협상에 따라 조정될
-              여지는 면접에서 확인해야 합니다.
-            </p>
-          ) : (
-            <p>
-              이 공고는 급여가 "협의"로 되어 있어 구체 수치가 제공되지 않습니다.
-            </p>
-          )}
-          <p className="pt-1">실제 연봉과 다를 수 있는 이유:</p>
-          <ul className="list-disc pl-4 space-y-0.5">
-            <li>회사 내부 연봉 테이블이 공개되지 않음</li>
-            <li>개인 스펙·경력 인정·협상에 따라 변동</li>
-            <li>인센티브·스톡옵션·복지 항목 미포함</li>
-          </ul>
-          <p className="pt-1">정확한 연봉은 면접 단계에서 회사 인사팀에 직접 확인하세요.</p>
-        </div>
-      )}
-    </section>
-  );
-}
-
-function RangeTiers({
-  info,
-}: {
-  info: Extract<SalaryInfo, { kind: "range" }>;
-}) {
-  const { min, max, tiers, jobBand } = info;
-  const applicableCount = tiers.filter((t) => t.applicable).length;
-  const bandLabel = jobBand
-    ? jobBand.kind === "any"
-      ? "경력무관"
-      : jobBand.label
-    : "연차 명시 없음";
-
-  return (
-    <div className="space-y-4">
-      {/* 메인 범위 박스 — 공고 원본 숫자 그대로 */}
-      <div className="rounded-xl border border-card-border/60 p-4 text-center space-y-1">
-        <div className="text-[10px] text-foreground/40 uppercase tracking-wide">
-          공고 명시 범위
-        </div>
-        <div className="text-2xl font-bold text-success">
-          {formatSalary(min, false)} ~ {formatSalary(max, false)}
-        </div>
-        <div className="text-[11px] text-foreground/40">
-          협상·경력 인정에 따라 이 범위 내에서 결정
-        </div>
-      </div>
-
-      {/* 대상 경력 라벨 */}
-      <div className="text-center text-xs">
-        <span className="text-foreground/50">대상 경력: </span>
-        <b
-          className={
-            jobBand
-              ? "text-accent-light"
-              : "text-warning"
-          }
-        >
-          {bandLabel}
-        </b>
-      </div>
-
-      {/* 4단계 타임라인 — 해당 연차만 하이라이트, 선형 분할 없음 */}
-      <div className="grid grid-cols-4 gap-1.5">
-        {tiers.map((t) => {
-          const active = jobBand ? t.applicable : false;
-          return (
-            <div
-              key={t.label}
-              className={`rounded-lg border p-2 text-center transition-all ${
-                active
-                  ? "bg-accent/20 border-accent/60"
-                  : "bg-card-border/10 border-card-border/40 opacity-50"
-              }`}
-            >
-              <div
-                className={`text-[11px] font-bold ${
-                  active ? "text-accent-light" : "text-foreground/40"
-                }`}
-              >
-                {t.label}
-              </div>
-              <div className="text-[9px] text-foreground/40 mt-0.5">
-                {t.years}
-              </div>
-            </div>
-          );
-        })}
-      </div>
-
-      {!jobBand && (
-        <p className="text-[11px] text-warning/80 text-center leading-relaxed">
-          ⚠ 공고에 연차 요건이 명시돼 있지 않아 경력 대상 구간을 특정할 수 없습니다.
-          범위만 참고하세요.
-        </p>
-      )}
-      {jobBand && applicableCount > 0 && (
-        <p className="text-[11px] text-foreground/40 text-center">
-          위 범위는 <b className="text-foreground/60">{bandLabel}</b> 대상이며,
-          다른 연차에는 해당되지 않습니다.
-        </p>
-      )}
-    </div>
-  );
-}
-
-function FixedDisplay({ value }: { value: number }) {
-  return (
-    <div className="rounded-xl border border-card-border/60 p-4 text-center space-y-1">
-      <div className="text-[10px] text-foreground/40 uppercase tracking-wide">
-        단일 명시 급여
-      </div>
-      <div className="text-2xl font-bold text-success">{formatKRW(value)}</div>
-      <div className="text-[11px] text-foreground/40">연차별 분포 추정 불가</div>
-    </div>
-  );
-}
-
-function BoundDisplay({ kind, value }: { kind: "ceiling" | "floor"; value: number }) {
-  const labelTop = kind === "ceiling" ? "공고 상한" : "공고 하한";
-  const note =
-    kind === "ceiling"
-      ? "이 금액을 넘지 않는 범위에서 결정"
-      : "이 금액 이상에서 시작";
-  // Bound 케이스는 "~" 기호가 이미 범위를 표시하므로 "약" 접두어는 생략
-  const display = formatSalary(value, false);
-  return (
-    <div className="rounded-xl border border-card-border/60 p-4 space-y-3">
-      <div className="flex items-baseline justify-between gap-3">
-        <div>
-          <div className="text-[10px] text-foreground/40 uppercase tracking-wide mb-1">
-            {labelTop}
-          </div>
-          <div className="text-2xl font-bold text-success">
-            {kind === "ceiling" ? "~ " : ""}
-            {display}
-            {kind === "floor" ? " ~" : ""}
-          </div>
-        </div>
-        <div className="text-[11px] text-foreground/50 text-right max-w-[55%]">
-          {note}
-        </div>
-      </div>
-      <div className="h-1.5 rounded-full bg-card-border/60 overflow-hidden">
-        <div
-          className="h-full bg-gradient-to-r from-success/60 to-accent-light"
-          style={{
-            width: "100%",
-            marginLeft: kind === "floor" ? "auto" : undefined,
-          }}
-        />
-      </div>
-      <p className="text-[11px] text-foreground/45 leading-relaxed">
-        {kind === "ceiling"
-          ? "공고가 상한만 제시해 연차별 분포를 추정할 수 없습니다. 시작 연봉은 면접 협상 단계에서 확인 필요."
-          : "공고가 하한만 제시해 상한이 열려 있습니다. 경력·성과에 따라 더 높은 오퍼가 가능할 수 있습니다."}
-      </p>
-    </div>
-  );
-}
-
-function NegotiableDisplay() {
-  return (
-    <div className="rounded-xl border border-card-border/60 p-4 text-center space-y-2">
-      <div className="text-2xl font-bold text-foreground/70">협의</div>
-      <p className="text-[11px] text-foreground/50 leading-relaxed">
-        공고에 구체 수치가 없습니다. 경력·면접 결과에 따라 결정되는 구조이며,
-        시장 표준 수준은 면접 단계에서 확인하세요.
-      </p>
-    </div>
-  );
-}
-
-// ── 유사 공고 연봉 분포 카드 (실제 데이터 집계) ─────────
+// ── 유사 공고 연봉 비교 카드 ─────────────────────────────
 function SimilarSalaryCard({
   phase,
   data,
@@ -707,211 +384,277 @@ function SimilarSalaryCard({
       <section className="job-card rounded-2xl bg-card-bg p-5 sm:p-6">
         <div className="flex items-center gap-3 text-sm text-foreground/50 py-2">
           <div className="w-4 h-4 border-2 border-accent/40 border-t-accent rounded-full animate-spin" />
-          유사 공고 연봉 분포를 계산하는 중…
+          유사 공고와 연봉 비교 중…
         </div>
       </section>
     );
   }
   if (phase === "error" || !data) return null;
 
-  const { stats, sampleSize, totalSimilar, thisJobValue, percentile, meta } = data;
+  const { stats, sampleSize, thisJobValue } = data;
 
-  // 샘플이 너무 작거나 stats 없으면 "비교 불가" 표시
-  if (!stats || sampleSize < 5) {
+  if (!stats || sampleSize < 3) {
     return (
       <section className="job-card rounded-2xl bg-card-bg p-5 sm:p-6 space-y-2">
-        <div className="flex items-center justify-between gap-2 flex-wrap">
-          <h2 className="text-lg font-bold text-foreground/90">📊 유사 공고 연봉 비교</h2>
-          <span className="px-2 py-0.5 text-[10px] rounded bg-foreground/10 text-foreground/50 font-bold uppercase tracking-wide">
-            데이터 부족
-          </span>
-        </div>
+        <h2 className="text-lg font-bold text-foreground/90">💰 연봉 비교</h2>
         <p className="text-sm text-foreground/50">
-          같은 직무·지역·고용형태·경력 대역까지 일치하는 유사 공고 샘플이{" "}
-          {sampleSize}개로 부족해 분포를 만들 수 없습니다. 필터를 좁게 걸면
-          신뢰도 낮은 비교를 피할 수 있지만, 샘플이 부족할 때 분포를 보여주지
-          않는 것이 더 정직하다고 판단했습니다.
+          비교 가능한 유사 공고가 부족합니다.
         </p>
       </section>
     );
   }
 
-  // 전체 가로 축: min ~ max. 각 포인트의 위치(%)
-  const span = Math.max(1, stats.max - stats.min);
-  const pos = (v: number) => ((v - stats.min) / span) * 100;
+  // 연봉 협의 공고: thisJobValue가 없지만 유사 공고 데이터는 있는 경우
+  if (thisJobValue == null) {
+    return (
+      <section className="job-card rounded-2xl bg-card-bg p-5 sm:p-6 space-y-5">
+        <h2 className="text-lg font-bold text-foreground/90">💰 이 포지션 시장 연봉</h2>
+        <p className="text-sm text-foreground/50">
+          이 공고는 연봉 협의이지만, 유사 공고 기준 시장 연봉을 확인할 수 있습니다.
+        </p>
+
+        {/* 핵심 수치: 예상 범위 */}
+        <div className="text-center space-y-1">
+          <div className="text-3xl sm:text-4xl font-black text-accent-light">
+            {formatSalary(stats.p25, false)} ~ {formatSalary(stats.p75, false)}
+          </div>
+          <p className="text-xs text-foreground/40">
+            중간값 {formatSalary(stats.median, false)}
+          </p>
+        </div>
+
+        {/* 범위 바 */}
+        <div className="space-y-3">
+          <div className="space-y-1.5">
+            <div className="flex justify-between text-[11px] text-foreground/40">
+              <span>하위 25%</span>
+              <span>중간값</span>
+              <span>상위 25%</span>
+            </div>
+            <div className="relative h-4 rounded-full bg-card-border/30 overflow-hidden">
+              {/* p25~p75 범위 바 */}
+              <div
+                className="absolute h-full rounded-full bg-accent/40"
+                style={{
+                  left: `${(stats.p25 / stats.max) * 100}%`,
+                  width: `${((stats.p75 - stats.p25) / stats.max) * 100}%`,
+                }}
+              />
+              {/* median 마커 */}
+              <div
+                className="absolute top-0 h-full w-0.5 bg-accent-light"
+                style={{ left: `${(stats.median / stats.max) * 100}%` }}
+              />
+            </div>
+            <div className="flex justify-between text-[11px] text-foreground/30">
+              <span>{formatSalary(stats.min, false)}</span>
+              <span>{formatSalary(stats.max, false)}</span>
+            </div>
+          </div>
+        </div>
+
+        {/* 협상 팁 */}
+        <div className="p-4 rounded-xl text-center text-sm font-medium bg-accent/10 border border-accent/30 text-accent-light">
+          면접 시 {formatSalary(stats.median, false)} 이상을 기준으로 협상해보세요
+        </div>
+
+        <p className="text-[10px] text-foreground/30 text-center">
+          같은 직무·지역·고용형태 공고 {sampleSize}개 기준
+        </p>
+      </section>
+    );
+  }
+
+  const diff = thisJobValue - stats.median;
+  const absDiff = Math.abs(diff);
+  const isHigher = diff >= 0;
+  const diffPercent = Math.round((absDiff / stats.median) * 100);
 
   return (
     <section className="job-card rounded-2xl bg-card-bg p-5 sm:p-6 space-y-5">
-      <div className="flex items-center justify-between gap-2 flex-wrap">
-        <h2 className="text-lg font-bold text-foreground/90">📊 유사 공고 연봉 비교</h2>
-        <span className="px-2 py-0.5 text-[10px] rounded bg-success/15 text-success font-bold uppercase tracking-wide">
-          실제 공고 집계
-        </span>
-      </div>
-
-      <div className="text-xs text-foreground/50">
-        <span className="text-foreground/80 font-medium">{meta.role}</span>
-        {meta.region && <> · <span className="text-foreground/80 font-medium">{meta.region}</span></>}
-        {" · "}
-        <span className="text-foreground/80 font-medium">유효 샘플 {sampleSize}개</span>
-        {totalSimilar > sampleSize && (
-          <span className="text-foreground/30">
-            {" "}(전체 {totalSimilar}개 중 이상치 제외)
-          </span>
-        )}
-      </div>
-
-      {/* 적용된 필터 축 */}
-      <div className="flex flex-wrap gap-1.5">
-        <FilterChip label={`직무: ${meta.role}`} active />
-        {meta.region && <FilterChip label={`지역: ${meta.region}`} active />}
-        {meta.filters.employmentType && (
-          <FilterChip label={`고용형태: ${meta.filters.employmentType}`} active />
-        )}
-        {meta.filters.experienceBand && (
-          <FilterChip label="경력 대역 일치" active />
-        )}
-        {meta.filters.tagOverlap && (
-          <FilterChip label="업종 태그 교집합" active />
-        )}
-      </div>
-
-      {/* 분포 가로 바 */}
-      <div className="pt-6 pb-10 relative">
-        <div className="relative h-3 rounded-full bg-card-border/50 overflow-visible">
-          {/* p25 ~ p75 구간 박스 */}
-          <div
-            className="absolute top-0 bottom-0 bg-accent/25 rounded-sm"
-            style={{
-              left: `${pos(stats.p25)}%`,
-              width: `${pos(stats.p75) - pos(stats.p25)}%`,
-            }}
-          />
-          {/* median 마커 */}
-          <div
-            className="absolute top-[-4px] bottom-[-4px] w-0.5 bg-accent-light"
-            style={{ left: `${pos(stats.median)}%` }}
-          />
-          {/* 이 공고 마커 (있을 때) */}
-          {thisJobValue != null &&
-            thisJobValue >= stats.min &&
-            thisJobValue <= stats.max && (
-              <div
-                className="absolute top-[-8px] bottom-[-8px] w-1 bg-success rounded-sm"
-                style={{ left: `${pos(thisJobValue)}%` }}
-              />
-            )}
+      {/* 핵심 한 줄: 더 받는지 덜 받는지 */}
+      <div className="text-center space-y-3">
+        <div
+          className={`text-4xl sm:text-5xl font-black ${
+            isHigher ? "text-success" : "text-red-400"
+          }`}
+        >
+          {isHigher ? "+" : "-"}
+          {formatSalary(absDiff, false)}
         </div>
-
-        {/* 스케일 라벨 */}
-        <div className="absolute left-0 right-0 top-7 flex justify-between text-[10px] text-foreground/40">
-          <span>{formatSalary(stats.min, false)}</span>
-          <span>{formatSalary(stats.max, false)}</span>
-        </div>
-
-        {/* 이 공고 라벨 */}
-        {thisJobValue != null && percentile != null && (
-          <div
-            className="absolute -bottom-0 text-[10px] font-bold text-success whitespace-nowrap"
-            style={{
-              left: `${Math.min(85, Math.max(5, pos(thisJobValue)))}%`,
-              transform: "translateX(-50%)",
-            }}
-          >
-            ● 이 공고 · 상위 {100 - percentile}%
-          </div>
-        )}
-      </div>
-
-      {/* 분포 수치 표 */}
-      <div className="grid grid-cols-5 gap-1.5 pt-2">
-        <DistCell label="최저" value={stats.min} />
-        <DistCell label="하위 25%" value={stats.p25} />
-        <DistCell label="중간값" value={stats.median} highlight />
-        <DistCell label="상위 25%" value={stats.p75} />
-        <DistCell label="최고" value={stats.max} />
-      </div>
-
-      {thisJobValue != null && (
-        <div className="p-3 rounded-lg bg-card-border/30 text-[12px] text-foreground/70 leading-relaxed">
-          이 공고의 대표 연봉{" "}
-          <b className="text-foreground/90">{formatSalary(thisJobValue, true)}</b>
-          {" "}은(는) 유사 공고 {sampleSize}개 분포에서
-          {percentile != null && (
+        <p className="text-sm sm:text-base text-foreground/80 leading-relaxed">
+          {isHigher ? (
             <>
-              {" "}
-              <b className="text-foreground/90">상위 {100 - percentile}%</b>
-              {" "}수준입니다.
+              유사 공고보다{" "}
+              <b className="text-success">{formatSalary(absDiff, false)}</b>{" "}
+              더 줍니다
+            </>
+          ) : (
+            <>
+              다른 유사 공고에서는{" "}
+              <b className="text-red-400">{formatSalary(absDiff, false)}</b>{" "}
+              더 받고 있습니다
             </>
           )}
-          {stats.median > 0 && (
-            <>
-              {" "}중간값({formatSalary(stats.median, true)}) 대비{" "}
-              <b
-                className={
-                  thisJobValue >= stats.median ? "text-success" : "text-warning"
-                }
-              >
-                {thisJobValue >= stats.median ? "+" : ""}
-                {Math.round(((thisJobValue - stats.median) / stats.median) * 100)}%
-              </b>
-              .
-            </>
-          )}
-        </div>
-      )}
+        </p>
+      </div>
 
-      <p className="text-[10px] text-foreground/30 border-t border-card-border/50 pt-2 leading-relaxed">
-        이 분포는 실시간 스크랩된 공고 중 <b>직무·지역·고용형태·경력 대역·업종
-        태그</b>가 일치하는 {sampleSize}개의 연봉을 집계한 <b>실제 데이터</b>입니다.
-        월급을 연봉 만원으로 오인한 값, 성과급 이상치(1,500만원 미만 또는 2억
-        초과)는 자동 제외됐습니다. 인센티브·스톡옵션·복지는 미반영이므로
-        시장 수준 비교용 참고값으로만 활용하세요.
+      {/* 심플 바: 이 공고 vs 시장 중간값 */}
+      <div className="space-y-2">
+        <SalaryBar
+          label="이 공고"
+          value={thisJobValue}
+          maxValue={Math.max(thisJobValue, stats.median) * 1.1}
+          color={isHigher ? "bg-success" : "bg-red-400"}
+          bold
+        />
+        <SalaryBar
+          label={`유사 ${sampleSize}개 중간값`}
+          value={stats.median}
+          maxValue={Math.max(thisJobValue, stats.median) * 1.1}
+          color="bg-foreground/30"
+        />
+      </div>
+
+      {/* 자극적 코멘트 */}
+      <div
+        className={`p-4 rounded-xl text-center text-sm font-medium ${
+          isHigher
+            ? "bg-success/10 border border-success/30 text-success"
+            : "bg-red-400/10 border border-red-400/30 text-red-400"
+        }`}
+      >
+        {isHigher
+          ? diffPercent >= 20
+            ? `시장 평균 대비 ${diffPercent}% 높은 연봉입니다. 놓치지 마세요.`
+            : diffPercent >= 5
+              ? `평균보다 ${diffPercent}% 높습니다. 괜찮은 조건이에요.`
+              : "시장 평균과 비슷한 수준입니다."
+          : diffPercent >= 20
+            ? `시장 평균보다 ${diffPercent}% 낮습니다. 더 좋은 조건이 있을 수 있어요.`
+            : diffPercent >= 5
+              ? `평균보다 ${diffPercent}% 낮습니다. 다른 공고도 비교해보세요.`
+              : "시장 평균과 비슷한 수준입니다."}
+      </div>
+
+      <p className="text-[10px] text-foreground/30 text-center">
+        같은 직무·지역·고용형태 공고 {sampleSize}개 기준
       </p>
     </section>
   );
 }
 
-function FilterChip({ label, active }: { label: string; active: boolean }) {
-  return (
-    <span
-      className={`px-2 py-0.5 text-[10px] rounded-full ${
-        active
-          ? "bg-accent/15 text-accent-light border border-accent/30"
-          : "bg-card-border/20 text-foreground/40 border border-card-border/40"
-      }`}
-    >
-      {label}
-    </span>
-  );
-}
-
-function DistCell({
+function SalaryBar({
   label,
   value,
-  highlight,
+  maxValue,
+  color,
+  bold,
 }: {
   label: string;
   value: number;
-  highlight?: boolean;
+  maxValue: number;
+  color: string;
+  bold?: boolean;
 }) {
+  const width = Math.max(15, (value / maxValue) * 100);
   return (
-    <div
-      className={`rounded-lg border p-2 text-center space-y-0.5 ${
-        highlight
-          ? "bg-accent/10 border-accent/40"
-          : "bg-card-border/20 border-card-border/40"
-      }`}
-    >
-      <div className="text-[10px] text-foreground/40">{label}</div>
-      <div
-        className={`text-xs font-bold ${
-          highlight ? "text-accent-light" : "text-foreground/80"
-        }`}
-      >
-        {formatSalary(value, false)}
+    <div className="space-y-1">
+      <div className="flex items-center justify-between text-xs">
+        <span
+          className={bold ? "text-foreground/90 font-bold" : "text-foreground/50"}
+        >
+          {label}
+        </span>
+        <span
+          className={bold ? "text-foreground/90 font-bold" : "text-foreground/50"}
+        >
+          {formatSalary(value, false)}
+        </span>
+      </div>
+      <div className="h-3 rounded-full bg-card-border/30 overflow-hidden">
+        <div
+          className={`h-full rounded-full ${color} transition-all`}
+          style={{ width: `${width}%` }}
+        />
       </div>
     </div>
+  );
+}
+
+// ── 경력 구간별 연봉 차트 ─────────────────────────────────
+function ExperienceSalaryChart({
+  phase,
+  data,
+}: {
+  phase: "idle" | "loading" | "done" | "error";
+  data: SimilarSalaryResponse | null;
+}) {
+  if (phase !== "done" || !data) return null;
+  const bands = data.experienceBands;
+  if (!bands || bands.length < 2) return null;
+
+  // 전체 밴드에서 최대값 (바 스케일 기준)
+  const globalMax = Math.max(...bands.map((b) => b.p75)) * 1.1;
+
+  return (
+    <section className="job-card rounded-2xl bg-card-bg p-5 sm:p-6 space-y-4">
+      <h2 className="text-lg font-bold text-foreground/90">📊 경력별 예상 연봉</h2>
+      <p className="text-xs text-foreground/40">
+        같은 직무·지역의 공고 데이터 기준, 경력 구간별 연봉 범위
+      </p>
+
+      <div className="space-y-3">
+        {bands.map((band) => {
+          const leftPct = (band.p25 / globalMax) * 100;
+          const widthPct = ((band.p75 - band.p25) / globalMax) * 100;
+          const medianPct = (band.median / globalMax) * 100;
+
+          return (
+            <div key={band.label} className="space-y-1">
+              {/* 라벨 + 수치 */}
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-foreground/70 w-14 shrink-0">
+                  {band.label}
+                </span>
+                <span className="text-xs text-foreground/50">
+                  {formatSalary(band.p25, false)} ~ {formatSalary(band.p75, false)}
+                </span>
+              </div>
+              {/* 범위 바 */}
+              <div className="relative h-3.5 rounded-full bg-card-border/20">
+                {/* p25~p75 범위 */}
+                <div
+                  className="absolute h-full rounded-full bg-accent/35"
+                  style={{ left: `${leftPct}%`, width: `${Math.max(widthPct, 2)}%` }}
+                />
+                {/* median 포인트 */}
+                <div
+                  className="absolute top-1/2 -translate-y-1/2 w-2 h-2 rounded-full bg-accent-light ring-2 ring-card-bg"
+                  style={{ left: `${medianPct}%` }}
+                />
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      {/* 범례 */}
+      <div className="flex items-center justify-center gap-4 text-[10px] text-foreground/35 pt-1">
+        <span className="flex items-center gap-1">
+          <span className="inline-block w-6 h-2 rounded-full bg-accent/35" />
+          25~75% 범위
+        </span>
+        <span className="flex items-center gap-1">
+          <span className="inline-block w-2 h-2 rounded-full bg-accent-light" />
+          중간값
+        </span>
+      </div>
+
+      <p className="text-[10px] text-foreground/30 text-center">
+        경력 구간별 공고 {bands.map((b) => `${b.label}(${b.sampleSize}건)`).join(", ")} 기준
+      </p>
+    </section>
   );
 }
 
